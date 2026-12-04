@@ -12,7 +12,8 @@ import {
   Volume2,
   VolumeX,
   Megaphone,
-  Flame
+  Flame,
+  PhoneCall
 } from 'lucide-react';
 import { UserRole, Staff } from '../../types';
 import {
@@ -28,6 +29,8 @@ import { GrammarQuizView } from './GrammarQuizView';
 import { OfficeEnglishView } from './OfficeEnglishView';
 import { LeaderboardView } from './LeaderboardView';
 import { AdminSettingsView } from './AdminSettingsView';
+import { EnglishLiveFriendView } from './EnglishLiveFriendView';
+import { useLiveAiAccessState } from '../../services/liveAiPermissionClient';
 import { getDatabase, ref, onValue, set, update } from 'firebase/database';
 import { getApp } from 'firebase/app';
 
@@ -37,6 +40,8 @@ interface EnglishAcademyModuleProps {
   staffList: Staff[];
   firebaseConfig?: any;
   isCloudEnabled?: boolean;
+  initialSubTab?: string;
+  canAccessLiveAi?: boolean;
 }
 
 export const EnglishAcademyView: React.FC<EnglishAcademyModuleProps> = ({
@@ -45,9 +50,38 @@ export const EnglishAcademyView: React.FC<EnglishAcademyModuleProps> = ({
   staffList,
   firebaseConfig,
   isCloudEnabled,
+  initialSubTab,
+  canAccessLiveAi,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<string>('home');
+  const [activeSubTab, setActiveSubTab] = useState<string>(initialSubTab || 'home');
   const [isSpeaking, setIsSpeaking] = useState(false);
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setActiveSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
+
+  const currentStaffId = useMemo(() => {
+    if (!currentUser) return null;
+    return staffList.find((s) => s.name === currentUser)?.id || null;
+  }, [currentUser, staffList]);
+
+  const liveAiAccess = useLiveAiAccessState({
+    currentUser,
+    role,
+    staffId: currentStaffId,
+    pollIntervalMs: activeSubTab === 'live-friend' ? 4000 : 12000,
+  });
+
+  const effectiveCanAccessLiveAi = useMemo(() => {
+    if (role === UserRole.ADMIN) return true;
+    const serverAllowed = liveAiAccess.verified ? liveAiAccess.allowed : true;
+    if (typeof canAccessLiveAi === 'boolean') {
+      return canAccessLiveAi && serverAllowed;
+    }
+    return liveAiAccess.allowed;
+  }, [role, canAccessLiveAi, liveAiAccess.verified, liveAiAccess.allowed]);
 
   // Safe User ID for storage keys
   const safeUserId = useMemo(() => {
@@ -518,6 +552,7 @@ export const EnglishAcademyView: React.FC<EnglishAcademyModuleProps> = ({
   // Navigation Items
   const navTabs = [
     { id: 'home', label: 'হোম ড্যাশবোর্ড', icon: LayoutDashboard },
+    ...(effectiveCanAccessLiveAi ? [{ id: 'live-friend', label: 'AI Live Friend', icon: PhoneCall }] : []),
     { id: 'courses', label: 'লার্নিং পাথ', icon: BookOpen },
     { id: 'speaking', label: 'AI স্পিকিং', icon: Mic },
     { id: 'vocabulary', label: 'ভোকাবুলারি', icon: BookmarkCheck },
@@ -579,6 +614,7 @@ export const EnglishAcademyView: React.FC<EnglishAcademyModuleProps> = ({
             onContinueLearning={() => setActiveSubTab('courses')}
             onCompleteDailyChallenge={handleCompleteDailyChallenge}
             dailyChallengeCompleted={profile.dailyGoalProgress >= (profile.dailyGoalTarget || 50)}
+            canAccessLiveAi={effectiveCanAccessLiveAi}
           />
         )}
 
@@ -588,6 +624,18 @@ export const EnglishAcademyView: React.FC<EnglishAcademyModuleProps> = ({
             onCompleteLesson={handleCompleteLesson}
             speakText={speakText}
             isSpeaking={isSpeaking}
+          />
+        )}
+
+        {activeSubTab === 'live-friend' && (
+          <EnglishLiveFriendView
+            currentUser={currentUser}
+            role={role}
+            staffId={currentStaffId}
+            firebaseConfig={firebaseConfig}
+            canAccessLiveAi={effectiveCanAccessLiveAi}
+            onAwardXp={handleAwardXp}
+            onIncrementSpeakingMinutes={handleIncrementSpeakingMinutes}
           />
         )}
 

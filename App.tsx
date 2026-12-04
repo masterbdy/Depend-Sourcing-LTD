@@ -143,6 +143,10 @@ import { safeUpdateRecovery } from "./services/safeUpdateRecoveryService";
 import { systemHealth } from "./services/systemHealthService";
 import { perf } from "./services/performanceDiagnostics";
 import { PWAUpdatePrompt } from "./components/PWAUpdatePrompt";
+import {
+  authenticateLiveAiCredentials,
+  clearLiveAiAuthSession,
+} from "./services/liveAiAuthClient";
 
 import localforage from "localforage";
 import {
@@ -3586,6 +3590,7 @@ const App: React.FC = () => {
           staffId: myUser?.staffId,
         };
         safeSetItem("active_session", JSON.stringify(sessionData));
+        void authenticateLiveAiCredentials(username.trim(), password).catch(() => {});
 
         if (myUser) {
           persistUserProfile(myUser, "UP_TO_DATE")
@@ -3788,6 +3793,7 @@ const App: React.FC = () => {
     setLoginError("");
     setActiveTab("dashboard");
     localStorage.removeItem("active_session");
+    clearLiveAiAuthSession(true);
     clearActiveProfile().catch(console.error);
   };
 
@@ -4630,6 +4636,7 @@ const App: React.FC = () => {
             billingRules={billingRules}
             setBillingRules={updateBillingRules}
             role={role!}
+            currentUser={currentUser}
             exportData={handleExport}
             importData={handleImport}
             cloudConfig={firebaseConfig}

@@ -12,7 +12,8 @@ import {
   CheckCircle2,
   Calendar,
   Layers,
-  GraduationCap
+  GraduationCap,
+  PhoneCall
 } from 'lucide-react';
 import { UserLearningProfile } from './types';
 import { COURSES_DATA } from './courseData';
@@ -23,6 +24,7 @@ interface HomeDashboardProps {
   onContinueLearning: () => void;
   onCompleteDailyChallenge: () => void;
   dailyChallengeCompleted: boolean;
+  canAccessLiveAi?: boolean;
 }
 
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
@@ -31,6 +33,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onContinueLearning,
   onCompleteDailyChallenge,
   dailyChallengeCompleted,
+  canAccessLiveAi = false,
 }) => {
   const [challengeClaimed, setChallengeClaimed] = useState(dailyChallengeCompleted);
 
@@ -265,6 +268,26 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </h3>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {canAccessLiveAi && (
+            <div
+              onClick={() => onNavigateTab('live-friend')}
+              className="cursor-pointer group bg-gradient-to-br from-emerald-500/10 via-indigo-500/5 to-white dark:from-emerald-950/30 dark:via-indigo-950/20 dark:to-gray-800 p-5 rounded-2xl border border-emerald-200 dark:border-emerald-800/60 shadow-sm hover:shadow-md hover:border-emerald-400 dark:hover:border-emerald-500 transition-all"
+            >
+              <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 flex items-center justify-center mb-3 group-hover:scale-110 transition-transform">
+                <PhoneCall className="w-5 h-5" />
+              </div>
+              <h4 className="font-bold text-sm text-gray-900 dark:text-white mb-1 group-hover:text-emerald-700 dark:group-hover:text-emerald-300 transition-colors">
+                English AI Live Friend
+              </h4>
+              <p className="text-xs text-gray-600 dark:text-gray-400 leading-relaxed mb-3">
+                সরাসরি ফোন কলের মতো রিয়েল-টাইম ইংরেজি কথোপকথন—যেকোনো সময় কথা বলুন ও ফ্লুয়েন্সি বাড়ান।
+              </p>
+              <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1 group-hover:translate-x-1 transition-transform">
+                লাইভ কল শুরু করুন <ArrowRight className="w-3.5 h-3.5" />
+              </span>
+            </div>
+          )}
+
           <div
             onClick={() => onNavigateTab('courses')}
             className="cursor-pointer group bg-white dark:bg-gray-800 p-5 rounded-2xl border border-gray-100 dark:border-gray-700/60 shadow-sm hover:shadow-md hover:border-violet-300 dark:hover:border-violet-600 transition-all"

@@ -7,6 +7,7 @@ interface SettingsProps {
   billingRules: BillingRule[];
   setBillingRules: React.Dispatch<React.SetStateAction<BillingRule[]>>;
   role: UserRole;
+  currentUser?: string | null;
   exportData: () => void;
   importData: (data: string) => void;
   cloudConfig: any;
@@ -27,7 +28,7 @@ interface SettingsProps {
   attendanceList?: any[];
 }
 
-const SettingsView: React.FC<SettingsProps> = ({ billingRules, setBillingRules, role, exportData, importData, cloudConfig, saveCloudConfig, staffList = [], productEditors = [], setProductEditors, allowedBackdateDays, setAllowedBackdateDays, festivalImage, setFestivalImage, companyLogo, setCompanyLogo, setStaffList, expenses = [], movements = [], advances = [], attendanceList = [] }) => {
+const SettingsView: React.FC<SettingsProps> = ({ billingRules, setBillingRules, role, currentUser = null, exportData, importData, cloudConfig, saveCloudConfig, staffList = [], productEditors = [], setProductEditors, allowedBackdateDays, setAllowedBackdateDays, festivalImage, setFestivalImage, companyLogo, setCompanyLogo, setStaffList, expenses = [], movements = [], advances = [], attendanceList = [] }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const festivalImageRef = useRef<HTMLInputElement>(null);
   const companyLogoRef = useRef<HTMLInputElement>(null);

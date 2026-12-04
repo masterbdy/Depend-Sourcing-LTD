@@ -59,6 +59,29 @@ export const SUPPORTED_LANGUAGES: LanguageConfig[] = [
   },
 ];
 
+// Dedicated Access Control Feature Entry (kept outside SUPPORTED_LANGUAGES so it does not create a language course card)
+export const LIVE_AI_CHAT_PERMISSION_CODE = 'live_ai_chat';
+
+export const LIVE_AI_CHAT_PERMISSION_CONFIG: LanguageConfig = {
+  code: LIVE_AI_CHAT_PERMISSION_CODE,
+  name: 'Live AI Chat',
+  nativeName: 'English AI Live Friend',
+  flag: '📞',
+  bannerGradient: 'from-emerald-600 via-teal-600 to-cyan-700',
+  primaryColor: 'emerald',
+  descriptionBn: 'রিয়েল-টাইম ভয়েস কনভারসেশন ও AI English Teacher ব্যবহারের অনুমতি।',
+  defaultAccess: false, // Disabled by default; Admin must explicitly grant access
+  hasRomanization: false,
+  voiceLangCode: 'en-US',
+  aiScenarioCategory: 'live',
+};
+
+// Combined Access Control items for AdminLearningAccessView
+export const ACCESS_CONTROL_ITEMS: LanguageConfig[] = [
+  ...SUPPORTED_LANGUAGES,
+  LIVE_AI_CHAT_PERMISSION_CONFIG,
+];
+
 // Helper to look up language by code
 export const getLanguageConfig = (code: string): LanguageConfig => {
   const found = SUPPORTED_LANGUAGES.find((lang) => lang.code === code);
@@ -74,6 +97,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalLearningSettings = {
     chinese: { enabledForEveryone: false, disabledGlobally: false },
     spanish: { enabledForEveryone: false, disabledGlobally: false },
     serbian: { enabledForEveryone: true, disabledGlobally: false },
+    live_ai_chat: { enabledForEveryone: false, disabledGlobally: false },
   },
   dailyXpLimit: 250,
   leaderboardEnabled: true,

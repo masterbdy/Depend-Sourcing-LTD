@@ -31,7 +31,8 @@ import {
   Radio,
   Clock,
   Zap,
-  BarChart3
+  BarChart3,
+  PhoneCall
 } from 'lucide-react';
 import { UserRole, Staff } from '../../types';
 import { EnglishAcademyView } from '../EnglishAcademy';
@@ -39,7 +40,18 @@ import { ChineseAcademyView } from './chinese';
 import { SpanishAcademyView } from './spanish';
 import { SerbianAcademyView } from './serbian';
 import { AdminLearningAccessView } from './admin/AdminLearningAccessView';
-import { SUPPORTED_LANGUAGES, DEFAULT_GLOBAL_SETTINGS, getLanguageConfig } from './core/languagesRegistry';
+import {
+  fetchLearningAcademyAccessFromServer,
+  syncLearningAcademyGlobalSettingsToServer,
+  syncLearningAcademyUserAccessToServer,
+  useLiveAiAccessState,
+} from '../../services/liveAiPermissionClient';
+import {
+  SUPPORTED_LANGUAGES,
+  DEFAULT_GLOBAL_SETTINGS,
+  LIVE_AI_CHAT_PERMISSION_CODE,
+  getLanguageConfig,
+} from './core/languagesRegistry';
 import {
   GlobalLearningSettings,
   LanguageAccessMap,
@@ -49,8 +61,19 @@ import {
 import { SPANISH_LESSONS_DATA } from './spanish/spanishLessonsData';
 import { CHINESE_LESSONS_DATA } from './chinese/chineseLessonsData';
 import { SERBIAN_LESSONS_DATA } from './serbian/serbianLessonsData';
-import { getDatabase, ref, onValue, set, push } from 'firebase/database';
+import { getDatabase, ref, onValue, set } from 'firebase/database';
 import { getApp } from 'firebase/app';
+
+const mergeGlobalSettingsWithDefaults = (raw: any): GlobalLearningSettings => ({
+  ...DEFAULT_GLOBAL_SETTINGS,
+  ...(raw && typeof raw === 'object' ? raw : {}),
+  languageAvailability: {
+    ...DEFAULT_GLOBAL_SETTINGS.languageAvailability,
+    ...(raw?.languageAvailability && typeof raw.languageAvailability === 'object'
+      ? raw.languageAvailability
+      : {}),
+  },
+});
 
 interface LearningAcademyViewProps {
   currentUser: string | null;
@@ -84,6 +107,7 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
 
   // Active View Tab: 'home' | 'serbian' | 'english' | 'chinese' | 'spanish' | 'admin'
   const [activeTab, setActiveTab] = useState<string>('home');
+  const [englishInitialSubTab, setEnglishInitialSubTab] = useState<string>('home');
 
   // Sub-navigation section within Home Dashboard
   const [activeSection, setActiveSection] = useState<DashboardSection>('courses');
@@ -111,11 +135,23 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
     return staffList.find((s) => s.name === currentUser);
   }, [currentUser, staffList]);
 
+  const liveAiAccess = useLiveAiAccessState({
+    currentUser,
+    role,
+    staffId: currentStaff?.id,
+  });
+
+  useEffect(() => {
+    if (!liveAiAccess.allowed && englishInitialSubTab === 'live-friend') {
+      setEnglishInitialSubTab('home');
+    }
+  }, [liveAiAccess.allowed, englishInitialSubTab]);
+
   // Global Settings State
   const [globalSettings, setGlobalSettings] = useState<GlobalLearningSettings>(() => {
     try {
       const saved = localStorage.getItem('learning_academy_global_settings');
-      if (saved) return JSON.parse(saved);
+      if (saved) return mergeGlobalSettingsWithDefaults(JSON.parse(saved));
     } catch {}
     return DEFAULT_GLOBAL_SETTINGS;
   });
@@ -134,6 +170,7 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
         chinese: s.hasChineseAcademyAccess === true,
         spanish: false,
         serbian: true,
+        live_ai_chat: false,
       };
     });
     return initial;
@@ -245,7 +282,39 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
     return initial;
   });
 
-  // Sync Global Settings & User Access with Firebase
+  // Sync Global Settings & User Access with Firebase and Server Access Control
+  useEffect(() => {
+    let active = true;
+    void fetchLearningAcademyAccessFromServer().then((res) => {
+      if (!active || !res.ok) return;
+      if (res.globalSettings) {
+        const merged = mergeGlobalSettingsWithDefaults(res.globalSettings);
+        setGlobalSettings(merged);
+        try {
+          localStorage.setItem('learning_academy_global_settings', JSON.stringify(merged));
+        } catch {}
+      }
+      if (res.userAccessMap && Object.keys(res.userAccessMap).length > 0) {
+        setUserAccessMap((prev) => {
+          const mergedMap = { ...prev, ...res.userAccessMap };
+          try {
+            localStorage.setItem('learning_academy_user_access_map', JSON.stringify(mergedMap));
+          } catch {}
+          return mergedMap;
+        });
+      }
+      if (Array.isArray(res.auditLogs) && res.auditLogs.length > 0) {
+        setAuditLogs(res.auditLogs);
+        try {
+          localStorage.setItem('learning_academy_audit_logs', JSON.stringify(res.auditLogs));
+        } catch {}
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUser, role, activeTab]);
+
   useEffect(() => {
     if (!firebaseConfig?.databaseURL) return;
     try {
@@ -256,8 +325,9 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
       const unsubSettings = onValue(settingsRef, (snap) => {
         const val = snap.val();
         if (val) {
-          setGlobalSettings(val);
-          localStorage.setItem('learning_academy_global_settings', JSON.stringify(val));
+          const merged = mergeGlobalSettingsWithDefaults(val);
+          setGlobalSettings(merged);
+          localStorage.setItem('learning_academy_global_settings', JSON.stringify(merged));
         }
       });
 
@@ -294,6 +364,18 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
   // Check authorization
   const isAuthorizedForLanguage = useCallback(
     (langCode: string): boolean => {
+      if (langCode === LIVE_AI_CHAT_PERMISSION_CODE) {
+        if (role === UserRole.ADMIN) return true;
+        const rule = globalSettings.languageAvailability?.[LIVE_AI_CHAT_PERMISSION_CODE];
+        if (rule?.disabledGlobally) return false;
+        const staffGrant = currentStaff
+          ? userAccessMap[currentStaff.id]?.[LIVE_AI_CHAT_PERMISSION_CODE]
+          : undefined;
+        if (typeof staffGrant === 'boolean') return staffGrant;
+        if (rule?.enabledForEveryone) return true;
+        return false;
+      }
+
       if (isAdminOrMD) return true;
 
       const rule = globalSettings.languageAvailability[langCode];
@@ -315,8 +397,15 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
 
       return langCode === 'english' || langCode === 'serbian';
     },
-    [isAdminOrMD, globalSettings, currentStaff, userAccessMap]
+    [isAdminOrMD, role, globalSettings, currentStaff, userAccessMap]
   );
+
+  const canAccessLiveAi = useMemo(() => {
+    if (!isAuthorizedForLanguage('english')) return false;
+    if (role === UserRole.ADMIN) return true;
+    const localAllowed = isAuthorizedForLanguage(LIVE_AI_CHAT_PERMISSION_CODE);
+    return liveAiAccess.verified ? liveAiAccess.allowed && localAllowed : localAllowed;
+  }, [isAuthorizedForLanguage, role, liveAiAccess.verified, liveAiAccess.allowed]);
 
   const availableLanguages = useMemo(() => {
     return SUPPORTED_LANGUAGES.filter((lang) => isAuthorizedForLanguage(lang.code));
@@ -668,7 +757,12 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
                 return (
                   <button
                     key={lang.code}
-                    onClick={() => setActiveTab(lang.code)}
+                    onClick={() => {
+                      if (lang.code === 'english') {
+                        setEnglishInitialSubTab('home');
+                      }
+                      setActiveTab(lang.code);
+                    }}
                     className={`px-4 py-2.5 rounded-2xl text-xs md:text-sm font-bold flex items-center gap-2 transition-all duration-200 active:scale-[0.96] shadow-md hover:brightness-105 ${
                       isActive
                         ? 'bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-xl shadow-violet-600/40 ring-2 ring-violet-400/50'
@@ -680,6 +774,23 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
                   </button>
                 );
               })}
+
+            {canAccessLiveAi && (
+              <button
+                onClick={() => {
+                  setEnglishInitialSubTab('live-friend');
+                  setActiveTab('english');
+                }}
+                className={`px-4 py-2.5 rounded-2xl text-xs md:text-sm font-black flex items-center gap-2 transition-all duration-200 active:scale-[0.96] shadow-md hover:brightness-105 ${
+                  activeTab === 'english' && englishInitialSubTab === 'live-friend'
+                    ? 'bg-emerald-500 text-slate-950 shadow-xl ring-2 ring-emerald-300/60'
+                    : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 border border-emerald-400/40 backdrop-blur-md'
+                }`}
+              >
+                <PhoneCall className="w-4 h-4 shrink-0" />
+                <span>English AI Live Friend</span>
+              </button>
+            )}
 
             {/* Admin Access Button */}
             {isAdminOrMD && (
@@ -802,7 +913,10 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
 
                 {/* 2. English Course 3D Card */}
                 <div
-                  onClick={() => setActiveTab('english')}
+                  onClick={() => {
+                    setEnglishInitialSubTab('home');
+                    setActiveTab('english');
+                  }}
                   className="group relative cursor-pointer overflow-hidden rounded-[2rem] bg-gradient-to-br from-[#3B0764] via-[#6D28D9] to-[#1E3A8A] p-6 text-white shadow-xl shadow-purple-950/20 hover:shadow-2xl hover:shadow-purple-500/25 transition-all duration-300 hover:-translate-y-1.5 border border-white/25 active:scale-[0.98]"
                 >
                   <div className="absolute top-0 right-0 w-32 h-32 bg-cyan-400/20 rounded-full blur-2xl pointer-events-none group-hover:scale-125 transition-transform" />
@@ -1473,6 +1587,8 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
           staffList={staffList}
           firebaseConfig={firebaseConfig}
           isCloudEnabled={isCloudEnabled}
+          initialSubTab={englishInitialSubTab}
+          canAccessLiveAi={canAccessLiveAi}
         />
       )}
 
@@ -1501,21 +1617,96 @@ export const LearningAcademyView: React.FC<LearningAcademyViewProps> = ({
           setStaffList={setStaffList}
           globalSettings={globalSettings}
           onUpdateGlobalSettings={(newSettings) => {
-            setGlobalSettings(newSettings);
-            localStorage.setItem('learning_academy_global_settings', JSON.stringify(newSettings));
+            const merged = mergeGlobalSettingsWithDefaults(newSettings);
+            setGlobalSettings(merged);
+            localStorage.setItem('learning_academy_global_settings', JSON.stringify(merged));
+
+            const logEntry: LearningAuditLog = {
+              id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: new Date().toISOString(),
+              performedBy: currentUser || 'Admin',
+              action: 'UPDATE_SETTINGS',
+              detailsBn: `${currentUser || 'Admin'} গ্লোবাল লার্নিং রুলস আপডেট করেছেন।`,
+            };
+            setAuditLogs((prev) => {
+              const next = [logEntry, ...prev].slice(0, 200);
+              localStorage.setItem('learning_academy_audit_logs', JSON.stringify(next));
+              return next;
+            });
+
+            if (firebaseConfig?.databaseURL) {
+              try {
+                const app = getApp();
+                const db = getDatabase(app, firebaseConfig.databaseURL);
+                void set(ref(db, 'learning_academy/settings_v2'), merged).catch(() => {});
+                void set(ref(db, `learning_academy/audit_logs/${logEntry.id}`), logEntry).catch(() => {});
+              } catch {}
+            }
+
+            void syncLearningAcademyGlobalSettingsToServer(merged).then((res) => {
+              if (res.ok) {
+                if (res.auditLogs) setAuditLogs(res.auditLogs);
+                void liveAiAccess.refreshNow();
+              }
+            });
           }}
           userAccessMap={userAccessMap}
           onUpdateUserAccess={(staffId, langCode, grant) => {
-            setUserAccessMap((prev) => ({
-              ...prev,
-              [staffId]: {
-                ...(prev[staffId] || {}),
-                [langCode]: grant,
-              },
-            }));
+            if (langCode === LIVE_AI_CHAT_PERMISSION_CODE && role !== UserRole.ADMIN) {
+              return;
+            }
+            const targetName = staffList.find((s) => s.id === staffId)?.name || staffId;
+            setUserAccessMap((prev) => {
+              const next = {
+                ...prev,
+                [staffId]: {
+                  ...(prev[staffId] || {}),
+                  [langCode]: grant,
+                },
+              };
+              localStorage.setItem('learning_academy_user_access_map', JSON.stringify(next));
+              return next;
+            });
+
+            const featureLabel = langCode === LIVE_AI_CHAT_PERMISSION_CODE ? 'Live AI Chat' : langCode;
+            const logEntry: LearningAuditLog = {
+              id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: new Date().toISOString(),
+              performedBy: currentUser || 'Admin',
+              targetUser: targetName,
+              targetUserId: staffId,
+              action: grant ? 'GRANT_ACCESS' : 'REVOKE_ACCESS',
+              languageCode: langCode,
+              languageName: featureLabel,
+              detailsBn: `${currentUser || 'Admin'} ${targetName}-কে ${featureLabel} অ্যাক্সেস ${
+                grant ? 'অনুমোদন দিয়েছেন' : 'বাতিল করেছেন'
+              }।`,
+            };
+            setAuditLogs((prev) => {
+              const next = [logEntry, ...prev].slice(0, 200);
+              localStorage.setItem('learning_academy_audit_logs', JSON.stringify(next));
+              return next;
+            });
+
+            if (firebaseConfig?.databaseURL) {
+              try {
+                const app = getApp();
+                const db = getDatabase(app, firebaseConfig.databaseURL);
+                void set(ref(db, `learning_academy/user_access/${staffId}/${langCode}`), grant).catch(() => {});
+                void set(ref(db, `learning_academy/audit_logs/${logEntry.id}`), logEntry).catch(() => {});
+              } catch {}
+            }
+
+            void syncLearningAcademyUserAccessToServer({ staffId, langCode, grant }).then((res) => {
+              if (res.ok) {
+                if (res.auditLogs) setAuditLogs(res.auditLogs);
+                void liveAiAccess.refreshNow();
+              }
+            });
           }}
           auditLogs={auditLogs}
           currentUser={currentUser}
+          currentUserRole={role}
         />
       )}
     </div>

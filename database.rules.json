@@ -1,7 +1,7 @@
 {
   "rules": {
-    ".read": "auth != null",
-    ".write": "auth != null",
+    ".read": false,
+    ".write": false,
     "products": {
       ".read": true,
       ".write": "auth != null && root.child('staffList').child(auth.uid).child('role').val() === 'ADMIN'"
@@ -52,6 +52,46 @@
       },
       ".indexOn": ["timestamp", "staffId"]
     },
+    "online_users": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "analytics": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "adminNotifications": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "reminderStates": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "reminderIdempotency": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "phoneBook": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "billingRules": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "appNotes": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "system_health": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "sync_health": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
     "learning": {
       ".read": true,
       ".write": "auth != null",
@@ -64,6 +104,37 @@
       "generated_lessons": {
         ".read": true,
         ".write": true
+      }
+    },
+    "english_academy": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "chinese_academy": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "learning_academy": {
+      ".read": "auth != null",
+      "settings_v2": {
+        "languageAvailability": {
+          "$lang": {
+            ".write": "auth != null && (root.child('staffList').child(auth.uid).child('role').val() === 'ADMIN' || ($lang !== 'live_ai_chat' && root.child('staffList').child(auth.uid).child('role').val() === 'MD'))"
+          }
+        },
+        "$other": {
+          ".write": "auth != null && (root.child('staffList').child(auth.uid).child('role').val() === 'ADMIN' || root.child('staffList').child(auth.uid).child('role').val() === 'MD')"
+        }
+      },
+      "user_access": {
+        "$staffId": {
+          "$lang": {
+            ".write": "auth != null && (root.child('staffList').child(auth.uid).child('role').val() === 'ADMIN' || ($lang !== 'live_ai_chat' && root.child('staffList').child(auth.uid).child('role').val() === 'MD'))"
+          }
+        }
+      },
+      "audit_logs": {
+        ".write": "auth != null && (root.child('staffList').child(auth.uid).child('role').val() === 'ADMIN' || root.child('staffList').child(auth.uid).child('role').val() === 'MD')"
       }
     }
   }

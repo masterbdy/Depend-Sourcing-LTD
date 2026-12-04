@@ -1,7 +1,30 @@
 import express from 'express';
+import http from 'node:http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { GoogleGenAI } from '@google/genai';
+import {
+  attachEnglishLiveWebSocketServer,
+  getEnglishLiveCapabilities,
+  mintEnglishLiveEphemeralToken,
+} from './services/englishLiveServerService';
+import {
+  authenticateWithAppCredentials,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  resolveVerifiedCallerFromRequest,
+  verifyBearerToken,
+} from './services/liveAiAuthService';
+import {
+  checkLiveAiChatPermission,
+  getLearningAcademyAccessForCaller,
+  updateLearningAcademyGlobalSettings,
+  updateLearningAcademyUserAccess,
+  verifyLiveAiAccessForCaller,
+} from './services/liveAiPermissionService';
+import { analyzeSpokenEnglishSentenceServer } from './services/englishCorrectionService';
+import { translateEnglishToBengaliServer } from './services/englishTranslationService';
+import { runAiEnglishTeacherStep } from './services/englishTeacherService';
 import {
   getEmailJobStatus,
   getEmailTransportSummary,
@@ -27,7 +50,7 @@ async function startServer() {
   const PORT = 3000;
 
   // Middleware to parse JSON request bodies
-  app.use(express.json());
+  app.use(express.json({ limit: '6mb' }));
 
   // Helper to safely get Gemini AI Client
   const getAiClient = () => {
@@ -1419,6 +1442,478 @@ Return ONLY valid JSON matching this exact structure:
     }
   });
 
+  const isAllowedLiveOrigin = (origin: string, hostHeader?: string): boolean => {
+    if (!origin) return false;
+    try {
+      const parsed = new URL(origin);
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
+        return true;
+      }
+      return (
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname === 'depend-sourcing-ltd.vercel.app' ||
+        hostname.endsWith('.vercel.app') ||
+        hostname.endsWith('.run.app')
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const applyLiveCorsHeaders = (req: express.Request, res: express.Response, methods: string) => {
+    const origin = typeof req.headers?.origin === 'string' ? req.headers.origin : '';
+    const hostHeader =
+      typeof req.headers?.['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host']
+        : typeof req.headers?.host === 'string'
+          ? req.headers.host
+          : '';
+    if (isAllowedLiveOrigin(origin, hostHeader)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', methods);
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  };
+
+  const isSecureReq = (req: express.Request) => {
+    const proto = String(req.headers?.['x-forwarded-proto'] || '').toLowerCase();
+    return proto === 'https' || req.secure || Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+  };
+
+  // Live AI signed session authentication endpoint
+  app.options('/api/auth/session', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, DELETE, OPTIONS');
+    return res.status(200).end();
+  });
+
+  app.delete('/api/auth/session', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader({ isSecure: isSecureReq(req) }));
+    return res.status(200).json({ ok: true });
+  });
+
+  app.get('/api/auth/session', async (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const auth = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+    if (auth.ok === false) {
+      return res.status(auth.httpStatus).json({
+        ok: false,
+        errorCode: auth.errorCode,
+        error: auth.error,
+      });
+    }
+    const perm = await checkLiveAiChatPermission(auth);
+    return res.status(200).json({
+      ok: true,
+      user: {
+        userId: auth.userId,
+        staffRecordId: auth.staffRecordId,
+        userName: auth.userName,
+        role: auth.role,
+        authMethod: auth.authMethod,
+      },
+      liveAiChatAllowed: perm.allowed,
+      reason: perm.reason,
+    });
+  });
+
+  app.post('/api/auth/session', async (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      if (typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim()) {
+        const fbAuth = await verifyBearerToken(body.firebaseIdToken.trim(), {
+          forceFreshStaffLookup: true,
+        });
+        if (fbAuth.ok === false) {
+          return res.status(fbAuth.httpStatus).json({
+            ok: false,
+            errorCode: fbAuth.errorCode,
+            error: fbAuth.error,
+          });
+        }
+        const perm = await checkLiveAiChatPermission(fbAuth);
+        return res.status(200).json({
+          ok: true,
+          token: body.firebaseIdToken.trim(),
+          user: {
+            userId: fbAuth.userId,
+            staffRecordId: fbAuth.staffRecordId,
+            userName: fbAuth.userName,
+            role: fbAuth.role,
+          },
+          liveAiChatAllowed: perm.allowed,
+          reason: perm.reason,
+        });
+      }
+
+      const result = await authenticateWithAppCredentials({
+        username: typeof body.username === 'string' ? body.username : '',
+        password: typeof body.password === 'string' ? body.password : '',
+      });
+      if (result.ok === false) {
+        return res.status(result.httpStatus).json({
+          ok: false,
+          errorCode: result.errorCode,
+          error: result.error,
+        });
+      }
+
+      res.setHeader(
+        'Set-Cookie',
+        buildSessionCookieHeader(result.token, { isSecure: isSecureReq(req) }),
+      );
+
+      const perm = await checkLiveAiChatPermission(result.user);
+      return res.status(200).json({
+        ok: true,
+        token: result.token,
+        expiresAt: result.expiresAt,
+        user: {
+          userId: result.user.userId,
+          staffRecordId: result.user.staffRecordId,
+          userName: result.user.userName,
+          role: result.user.role,
+        },
+        liveAiChatAllowed: perm.allowed,
+        reason: perm.reason,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        errorCode: 'AUTH_SESSION_ERROR',
+        error: err?.message || 'Failed to authenticate session.',
+      });
+    }
+  });
+
+  // Existing Learning Academy Access Control synchronization endpoint (includes Live AI Chat)
+  app.options('/api/learning-academy/access', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, OPTIONS');
+    return res.status(200).end();
+  });
+
+  app.get('/api/learning-academy/access', async (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+    if (caller.ok === false) {
+      return res.status(caller.httpStatus).json({
+        ok: false,
+        errorCode: caller.errorCode,
+        error: caller.error,
+      });
+    }
+    const state = await getLearningAcademyAccessForCaller(caller);
+    if (state.ok === false) {
+      return res.status(state.httpStatus).json({
+        ok: false,
+        errorCode: state.errorCode,
+        error: state.error,
+      });
+    }
+    return res.status(200).json(state);
+  });
+
+  app.post('/api/learning-academy/access', async (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+    if (caller.ok === false) {
+      return res.status(caller.httpStatus).json({
+        ok: false,
+        errorCode: caller.errorCode,
+        error: caller.error,
+      });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.action === 'update_global_settings' && body.globalSettings) {
+      const updated = await updateLearningAcademyGlobalSettings(caller, body.globalSettings);
+      if (updated.ok === false) {
+        return res.status(updated.httpStatus).json({
+          ok: false,
+          errorCode: updated.errorCode,
+          error: updated.error,
+        });
+      }
+      return res.status(200).json(updated);
+    }
+
+    const updated = await updateLearningAcademyUserAccess(caller, {
+      staffId: typeof body.staffId === 'string' ? body.staffId : '',
+      langCode: typeof body.langCode === 'string' ? body.langCode : '',
+      grant: body.grant,
+    });
+    if (updated.ok === false) {
+      return res.status(updated.httpStatus).json({
+        ok: false,
+        errorCode: updated.errorCode,
+        error: updated.error,
+      });
+    }
+    return res.status(200).json(updated);
+  });
+
+  // English AI Live Friend capability + ephemeral token endpoints
+  app.options('/api/english-live/token', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, OPTIONS');
+    return res.status(200).end();
+  });
+
+  app.get('/api/english-live/token', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    return res.status(200).json(getEnglishLiveCapabilities());
+  });
+
+  app.post('/api/english-live/token', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+      const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+      if (caller.ok === false) {
+        return res.status(caller.httpStatus).json({
+          ok: false,
+          errorCode: caller.errorCode,
+          error: caller.error,
+        });
+      }
+
+      const perm = await verifyLiveAiAccessForCaller(caller);
+      if (perm.ok === false) {
+        return res.status(perm.httpStatus).json({
+          ok: false,
+          errorCode: perm.errorCode,
+          error: perm.error,
+        });
+      }
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await mintEnglishLiveEphemeralToken({
+        language: body.language,
+        mode: body.mode,
+        practiceTopic: body.practiceTopic,
+        voiceName: body.voiceName,
+        userId: caller.userId,
+        userName: caller.userName,
+        resumeSummary: typeof body.resumeSummary === 'string' ? body.resumeSummary : undefined,
+        teacherContext: typeof body.teacherContext === 'string' ? body.teacherContext : undefined,
+      });
+
+      if (result.ok === false) {
+        return res.status(result.httpStatus).json({
+          ok: false,
+          errorCode: result.errorCode,
+          error: result.error,
+        });
+      }
+
+      return res.status(200).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        errorCode: 'TOKEN_MINT_FAILED',
+        error: err?.message || 'Failed to mint ephemeral session token.',
+      });
+    }
+  });
+
+  // Independent Pipeline B: Real-time spoken English correction endpoint (decoupled from Live AI)
+  app.options('/api/english-live/correct', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'POST, OPTIONS');
+    return res.status(200).end();
+  });
+
+  app.post('/api/english-live/correct', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+      const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+      if (caller.ok === false) {
+        return res.status(caller.httpStatus).json({
+          ok: false,
+          errorCode: caller.errorCode,
+          error: caller.error,
+        });
+      }
+
+      const perm = await verifyLiveAiAccessForCaller(caller);
+      if (perm.ok === false) {
+        return res.status(perm.httpStatus).json({
+          ok: false,
+          errorCode: perm.errorCode,
+          error: perm.error,
+        });
+      }
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await analyzeSpokenEnglishSentenceServer({
+        sentence: typeof body.sentence === 'string' ? body.sentence : '',
+        sentenceId: typeof body.sentenceId === 'string' ? body.sentenceId : undefined,
+        context: typeof body.context === 'string' ? body.context : undefined,
+      });
+
+      if (result.ok === false) {
+        return res.status(result.httpStatus).json({
+          ok: false,
+          errorCode: result.errorCode,
+          error: result.error,
+        });
+      }
+
+      return res.status(200).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        errorCode: 'CORRECTION_FAILED',
+        error: err?.message || 'Failed to analyze spoken English sentence.',
+      });
+    }
+  });
+
+  // Independent Pipeline C: On-demand Bengali translation of AI English replies (decoupled from Live AI)
+  app.options('/api/english-live/translate', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'GET, POST, OPTIONS');
+    return res.status(200).end();
+  });
+
+  app.get('/api/english-live/translate', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: false });
+    if (caller.ok === false || caller.role !== UserRole.ADMIN) {
+      return res.status(caller.ok === false ? caller.httpStatus : 403).json({
+        ok: false,
+        errorCode: caller.ok === false ? caller.errorCode : 'FORBIDDEN_ADMIN_ONLY',
+        error: 'Admin authorization is required.',
+      });
+    }
+    const { getTranslationUsageMetrics } = await import('./services/englishTranslationService');
+    return res.status(200).json({
+      ok: true,
+      metrics: getTranslationUsageMetrics(),
+    });
+  });
+
+  app.post('/api/english-live/translate', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+      const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+      if (caller.ok === false) {
+        return res.status(caller.httpStatus).json({
+          ok: false,
+          errorCode: caller.errorCode,
+          quotaScope: 'auth',
+          retryable: false,
+          error: caller.error,
+        });
+      }
+
+      const perm = await verifyLiveAiAccessForCaller(caller);
+      if (perm.ok === false) {
+        return res.status(perm.httpStatus).json({
+          ok: false,
+          errorCode: perm.errorCode,
+          quotaScope: 'auth',
+          retryable: false,
+          error: perm.error,
+        });
+      }
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await translateEnglishToBengaliServer({
+        text: typeof body.text === 'string' ? body.text : '',
+        turnId: typeof body.turnId === 'string' ? body.turnId : undefined,
+      });
+
+      if (result.ok === false) {
+        if (result.retryAfterSeconds && result.retryAfterSeconds > 0) {
+          res.setHeader('Retry-After', String(result.retryAfterSeconds));
+        }
+        return res.status(result.httpStatus).json({
+          ok: false,
+          errorCode: result.errorCode,
+          quotaScope: result.quotaScope,
+          retryable: result.retryable,
+          retryAfterSeconds: result.retryAfterSeconds,
+          error: result.error,
+          diagnosticDetail: result.diagnosticDetail,
+          metrics: result.metrics,
+        });
+      }
+
+      return res.status(200).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        errorCode: 'TRANSLATION_FAILED',
+        quotaScope: 'transient',
+        retryable: true,
+        error: err?.message || 'Failed to translate English reply to Bengali.',
+      });
+    }
+  });
+
+  // Independent Pipeline D: AI English Teacher structured lesson, level evaluation, & Bangla correction state
+  app.options('/api/english-teacher/step', (req, res) => {
+    applyLiveCorsHeaders(req, res, 'POST, OPTIONS');
+    return res.status(200).end();
+  });
+
+  app.post('/api/english-teacher/step', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+      const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+      if (caller.ok === false) {
+        return res.status(caller.httpStatus).json({
+          ok: false,
+          errorCode: caller.errorCode,
+          error: caller.error,
+        });
+      }
+
+      const perm = await verifyLiveAiAccessForCaller(caller);
+      if (perm.ok === false) {
+        return res.status(perm.httpStatus).json({
+          ok: false,
+          errorCode: perm.errorCode,
+          error: perm.error,
+        });
+      }
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await runAiEnglishTeacherStep({
+        action: body.action || 'start_lesson',
+        userId: caller.userId,
+        userName: caller.userName,
+        focusArea: body.focusArea,
+        requestedLessonId: body.requestedLessonId,
+        studentAnswer: typeof body.studentAnswer === 'string' ? body.studentAnswer : undefined,
+        progressState: body.progressState,
+        currentLesson: body.currentLesson,
+        conversationHistory: Array.isArray(body.conversationHistory) ? body.conversationHistory : [],
+      });
+
+      if (result.ok === false) {
+        return res.status(result.httpStatus).json({
+          ok: false,
+          errorCode: result.errorCode,
+          error: result.error,
+        });
+      }
+
+      return res.status(200).json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        errorCode: 'TEACHER_STEP_FAILED',
+        error: err?.message || 'AI English Teacher step failed.',
+      });
+    }
+  });
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1435,7 +1930,10 @@ Return ONLY valid JSON matching this exact structure:
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  attachEnglishLiveWebSocketServer(httpServer);
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
 
     // Persistent Express background scheduler loop (checks Asia/Dhaka schedules & 10-min snoozes every 60s)

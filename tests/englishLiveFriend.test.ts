@@ -1,0 +1,435 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { WebSocket } from 'ws';
+import {
+  ENGLISH_LIVE_MODEL,
+  ENGLISH_LIVE_VOICES,
+  buildEnglishFriendSystemInstruction,
+  isValidEnglishLiveVoice,
+  normalizeEnglishLiveLanguage,
+  normalizeEnglishLiveMode,
+} from '../services/englishLiveConfig.js';
+import {
+  attachEnglishLiveWebSocketServer,
+  getEnglishLiveCapabilities,
+  mintEnglishLiveEphemeralToken,
+  validateLiveSessionParams,
+} from '../services/englishLiveServerService.js';
+import tokenHandler from '../api/english-live/token.js';
+import { issueSignedSessionToken } from '../services/liveAiAuthService.js';
+import { UserRole } from '../types.js';
+import {
+  EnglishLiveSessionClient,
+  base64ToPcm16Float32,
+  bytesToBase64,
+  computeRms,
+  downsampleFloat32,
+  float32ToPcm16Bytes,
+} from '../services/englishLiveClient.js';
+import {
+  buildResumeSummary,
+  clearEnglishLiveHistory,
+  deleteEnglishLiveSession,
+  loadEnglishLiveSessions,
+  resolveEnglishLiveUserId,
+  saveEnglishLiveSession,
+  type EnglishLiveSessionRecord,
+} from '../services/englishLiveHistoryService.js';
+
+let passed = 0;
+let failed = 0;
+
+function assert(condition: boolean, message: string) {
+  if (condition) {
+    console.log(`  PASS: ${message}`);
+    passed++;
+  } else {
+    console.error(`  FAIL: ${message}`);
+    failed++;
+  }
+}
+
+// Isolated in-memory localStorage mock
+const memoryStore = new Map<string, string>();
+Object.defineProperty(globalThis, 'localStorage', {
+  value: {
+    getItem: (k: string) => (memoryStore.has(k) ? memoryStore.get(k)! : null),
+    setItem: (k: string, v: string) => memoryStore.set(k, String(v)),
+    removeItem: (k: string) => memoryStore.delete(k),
+    clear: () => memoryStore.clear(),
+    key: (idx: number) => Array.from(memoryStore.keys())[idx] || null,
+    get length() {
+      return memoryStore.size;
+    },
+  },
+  configurable: true,
+});
+
+function createMockRes() {
+  const headers: Record<string, string> = {};
+  const result: { statusCode: number; body: any; ended: boolean; headers: Record<string, string> } = {
+    statusCode: 200,
+    body: null,
+    ended: false,
+    headers,
+  };
+  const res: any = {
+    setHeader(name: string, value: string) {
+      headers[name.toLowerCase()] = value;
+    },
+    status(code: number) {
+      result.statusCode = code;
+      return res;
+    },
+    json(payload: any) {
+      result.body = payload;
+      return res;
+    },
+    end() {
+      result.ended = true;
+      return res;
+    },
+  };
+  return { res, result };
+}
+
+async function runTests() {
+  console.log('\n=== English AI Live Friend Test Suite ===\n');
+
+  // 1. Config & English-only policy
+  console.log('1. Config, English-Only Enforcement & Persona Instructions');
+  assert(ENGLISH_LIVE_MODEL === 'gemini-3.8-live', 'Uses official gemini-3.8-live model');
+  assert(normalizeEnglishLiveLanguage(undefined) === 'en', 'Defaults missing language to English');
+  assert(normalizeEnglishLiveLanguage('en') === 'en', 'Accepts "en" language code');
+  assert(normalizeEnglishLiveLanguage('english') === 'en', 'Normalizes "english" to "en"');
+  assert(normalizeEnglishLiveLanguage('bn') === null, 'Rejects Bengali ("bn") in v1');
+  assert(normalizeEnglishLiveLanguage('es') === null, 'Rejects Spanish ("es") in v1');
+  assert(normalizeEnglishLiveLanguage('zh') === null, 'Rejects Chinese ("zh") in v1');
+  assert(normalizeEnglishLiveLanguage('sr') === null, 'Rejects Serbian ("sr") in v1');
+  assert(isValidEnglishLiveVoice('Zephyr'), 'Accepts Zephyr voice');
+  assert(isValidEnglishLiveVoice('Fenrir'), 'Accepts Fenrir voice');
+  assert(!isValidEnglishLiveVoice('UnknownVoice'), 'Rejects invalid voice');
+  assert(ENGLISH_LIVE_VOICES.length === 5, 'Exposes 5 valid Gemini Live voices');
+  assert(normalizeEnglishLiveMode('practice') === 'practice', 'Normalizes practice mode');
+  assert(normalizeEnglishLiveMode('other') === 'free', 'Defaults unknown mode to free');
+
+  const freePrompt = buildEnglishFriendSystemInstruction({ mode: 'free', userName: 'Mehedi' });
+  assert(
+    freePrompt.includes('Speak and respond ONLY in natural, clear English') &&
+      freePrompt.includes('MODE: Free Conversation') &&
+      freePrompt.includes('CONVERSATION FLOW & NATURAL SUPPORT') &&
+      freePrompt.includes('NEVER verbally correct') &&
+      freePrompt.includes('Mehedi'),
+    'Builds friendly English-only free conversation instruction keeping corrections strictly visual',
+  );
+
+  const practicePrompt = buildEnglishFriendSystemInstruction({
+    mode: 'practice',
+    practiceTopic: 'Business & Office',
+    resumeSummary: 'Topic: Business & Office. Recent turns -> User: Good morning',
+  });
+  assert(
+    practicePrompt.includes('MODE: English Practice (Focus topic: Business & Office)') &&
+      practicePrompt.includes('PREVIOUS CONVERSATION CONTEXT'),
+    'Builds focused English Practice instruction with resume summary',
+  );
+
+  // 2. Server Validation & Capabilities
+  console.log('\n2. Server Validation, Security & Vercel Token Endpoint');
+  const caps = getEnglishLiveCapabilities();
+  assert(caps.model === 'gemini-3.8-live', 'Capabilities expose gemini-3.8-live');
+  assert(
+    caps.supportedLanguages.length === 1 && caps.supportedLanguages[0] === 'en',
+    'Capabilities restrict supportedLanguages strictly to ["en"]',
+  );
+  assert(caps.speedSupported === false, 'Does not fake speech speed support');
+
+  const badLang = validateLiveSessionParams({ language: 'bn', voiceName: 'Zephyr' });
+  assert(badLang.ok === false && badLang.errorCode === 'UNSUPPORTED_LANGUAGE', 'Rejects non-English request');
+
+  const badVoice = validateLiveSessionParams({ language: 'en', voiceName: 'FakeRobot' });
+  assert(badVoice.ok === false && badVoice.errorCode === 'INVALID_VOICE', 'Rejects unknown voice name');
+
+  // Test token API handler
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+
+  // OPTIONS allowed origin
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler(
+      { method: 'OPTIONS', headers: { origin: 'https://depend-sourcing-ltd.vercel.app' } },
+      res,
+    );
+    assert(result.statusCode === 200 && result.ended, 'OPTIONS returns 200 for allowed origin');
+    assert(
+      result.headers['access-control-allow-origin'] === 'https://depend-sourcing-ltd.vercel.app',
+      'Sets exact origin CORS header without wildcard',
+    );
+  }
+
+  // OPTIONS disallowed origin
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler({ method: 'OPTIONS', headers: { origin: 'https://untrusted.example.com' } }, res);
+    assert(!result.headers['access-control-allow-origin'], 'Omits CORS ACAO header for untrusted origin');
+  }
+
+  // GET capabilities
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler({ method: 'GET', headers: {} }, res);
+    assert(result.statusCode === 200 && result.body?.ok === true && result.body?.configured === false, 'GET reports configured=false when API key missing');
+  }
+
+  // PUT method not allowed
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler({ method: 'PUT', headers: {} }, res);
+    assert(result.statusCode === 405, 'Rejects unsupported HTTP method with 405');
+  }
+
+  // POST missing user auth
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler({ method: 'POST', headers: {}, body: { language: 'en' } }, res);
+    assert(result.statusCode === 401 && result.body?.errorCode === 'AUTH_ERROR', 'Rejects unauthenticated POST with 401');
+  }
+
+  // POST invalid bearer format
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer invalid-token' },
+        body: { language: 'en', userId: 'staff_1' },
+      },
+      res,
+    );
+    assert(result.statusCode === 401 && result.body?.errorCode === 'AUTH_ERROR', 'Rejects malformed bearer token with 401');
+  }
+
+  const adminToken = issueSignedSessionToken({
+    userId: 'user_mehedi',
+    userName: 'Mehedi',
+    role: UserRole.ADMIN,
+  }).token;
+
+  // POST spoofed x-user-id without signed Bearer token -> 401 AUTH_ERROR
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler(
+      {
+        method: 'POST',
+        headers: { 'x-user-id': 'staff_mehedi' },
+        body: { language: 'en', mode: 'free', voiceName: 'Zephyr', userId: 'staff_mehedi' },
+      },
+      res,
+    );
+    assert(result.statusCode === 401 && result.body?.errorCode === 'AUTH_ERROR', 'Rejects spoofed x-user-id without cryptographic Bearer token');
+  }
+
+  // POST authenticated Admin missing server GEMINI_API_KEY
+  {
+    const { res, result } = createMockRes();
+    await tokenHandler(
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: { language: 'en', mode: 'free', voiceName: 'Zephyr' },
+      },
+      res,
+    );
+    assert(result.statusCode === 503 && result.body?.errorCode === 'API_KEY_MISSING', 'Returns 503 API_KEY_MISSING cleanly when server secret missing for authorized Admin');
+  }
+
+  const directMissing = await mintEnglishLiveEphemeralToken({ userId: 'staff_1', language: 'en' });
+  assert(directMissing.ok === false && directMissing.httpStatus === 503, 'mintEnglishLiveEphemeralToken reports 503 cleanly');
+
+  // 3. WebSocket Bridge Server Handshake & Error Handling
+  console.log('\n3. Express HTTP + WebSocket Bridge (/api/english-live/ws)');
+  const testServer = http.createServer((_req, res) => {
+    res.statusCode = 200;
+    res.end('ok');
+  });
+  const wss = attachEnglishLiveWebSocketServer(testServer);
+
+  await new Promise<void>((resolve) => testServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = testServer.address() as any;
+  const baseWsUrl = `ws://127.0.0.1:${addr.port}/api/english-live/ws`;
+
+  // Authorized Admin + Missing API key -> structured error event
+  const wsMissingKeyMsg: any = await new Promise((resolve) => {
+    const client = new WebSocket(`${baseWsUrl}?token=${encodeURIComponent(adminToken)}&language=en&voice=Zephyr`);
+    client.on('message', (data) => {
+      try {
+        resolve(JSON.parse(data.toString()));
+      } catch {
+        resolve(null);
+      }
+    });
+    client.on('error', () => resolve(null));
+  });
+  assert(
+    wsMissingKeyMsg?.type === 'error' && wsMissingKeyMsg?.errorCode === 'API_KEY_MISSING',
+    'WS bridge returns structured API_KEY_MISSING frame when GEMINI_API_KEY is unset for authorized caller',
+  );
+
+  // Missing token / spoofed uid -> 1008 AUTH_ERROR
+  process.env.GEMINI_API_KEY = 'AIzaTestPlaceholderKeyForAuthCheckOnly12345';
+  const wsNoAuthMsg: any = await new Promise((resolve) => {
+    const client = new WebSocket(`${baseWsUrl}?uid=staff_1&language=en`);
+    client.on('message', (data) => {
+      try {
+        resolve(JSON.parse(data.toString()));
+      } catch {
+        resolve(null);
+      }
+    });
+    client.on('error', () => resolve(null));
+  });
+  assert(
+    wsNoAuthMsg?.type === 'error' && wsNoAuthMsg?.errorCode === 'AUTH_ERROR',
+    'WS bridge rejects unauthenticated or spoofed uid with AUTH_ERROR',
+  );
+
+  if (prevKey === undefined) {
+    delete process.env.GEMINI_API_KEY;
+  } else {
+    process.env.GEMINI_API_KEY = prevKey;
+  }
+  await new Promise<void>((resolve) => wss.close(() => testServer.close(() => resolve())));
+
+  // 4. Client Bundle Security & Audio DSP / Barge-in Interruption
+  console.log('\n4. Client Audio DSP, PCM Conversion, Interruption & Bundle Isolation');
+  const clientCode = fs.readFileSync(path.resolve('services/englishLiveClient.ts'), 'utf8');
+  const viewCode = fs.readFileSync(
+    path.resolve('views/EnglishAcademy/EnglishLiveFriendView.tsx'),
+    'utf8',
+  );
+  assert(!clientCode.includes('@google/genai'), 'Client audio transport does not import @google/genai');
+  assert(!clientCode.includes('GEMINI_API_KEY'), 'Client audio transport never references GEMINI_API_KEY');
+  assert(!viewCode.includes('@google/genai'), 'UI component does not import @google/genai');
+  assert(!viewCode.includes('GEMINI_API_KEY'), 'UI component never references or renders GEMINI_API_KEY');
+
+  const input48k = new Float32Array(480);
+  for (let i = 0; i < input48k.length; i++) {
+    input48k[i] = Math.sin((2 * Math.PI * 440 * i) / 48000) * 0.5;
+  }
+  const downsampled16k = downsampleFloat32(input48k, 48000, 16000);
+  assert(downsampled16k.length === 160, 'Downsamples 48kHz (480 samples) to exact 16kHz (160 samples)');
+
+  const downsampledFrom441 = downsampleFloat32(new Float32Array(441), 44100, 16000);
+  assert(downsampledFrom441.length === 160, 'Downsamples 44.1kHz (441 samples) to 16kHz (160 samples)');
+
+  const pcmBytes = float32ToPcm16Bytes(downsampled16k);
+  assert(pcmBytes.byteLength === 320, 'Converts 160 Float32 samples into 320 Int16 LE bytes');
+  const b64 = bytesToBase64(pcmBytes);
+  const decoded = base64ToPcm16Float32(b64);
+  let maxErr = 0;
+  for (let i = 0; i < decoded.length; i++) {
+    maxErr = Math.max(maxErr, Math.abs(decoded[i] - downsampled16k[i]));
+  }
+  assert(decoded.length === 160 && maxErr < 0.001, 'PCM16 base64 roundtrip preserves audio samples cleanly');
+
+  const silentRms = computeRms(new Float32Array(64));
+  const waveRms = computeRms(downsampled16k);
+  assert(silentRms === 0 && waveRms > 0.25 && waveRms < 0.45, 'computeRms distinguishes silence from voice signal');
+
+  // Test instant barge-in audio interruption
+  let stoppedSources = 0;
+  let aiSpeakingReported: boolean = true;
+  const client = new EnglishLiveSessionClient({
+    onStateChange: () => {},
+    onUserSpeakingChange: () => {},
+    onAiSpeakingChange: (speaking) => {
+      aiSpeakingReported = speaking;
+    },
+    onInputTranscript: () => {},
+    onOutputTranscript: () => {},
+    onInterrupted: () => {},
+    onError: () => {},
+  });
+  const mockSrc = {
+    onended: () => {},
+    stop: () => {
+      stoppedSources++;
+    },
+    disconnect: () => {},
+  };
+  (client as any).activeSources.add(mockSrc);
+  (client as any).nextStartTime = 42.5;
+  client.interruptPlayback();
+  assert(
+    stoppedSources === 1 &&
+      (client as any).activeSources.size === 0 &&
+      (client as any).nextStartTime === 0 &&
+      !aiSpeakingReported,
+    'interruptPlayback stops active AI audio sources immediately and resets queue time',
+  );
+
+  // 5. History & Per-User Isolation
+  console.log('\n5. Transcript History Persistence & Per-User Isolation');
+  const idAlice = await resolveEnglishLiveUserId({ currentUser: 'Alice', staffId: 'S-101' });
+  const idBob = await resolveEnglishLiveUserId({ currentUser: 'Bob', staffId: 'S-202' });
+  assert(idAlice.userId !== idBob.userId, 'Assigns distinct isolated storage IDs per user');
+
+  const aliceSession: EnglishLiveSessionRecord & { rawAudioBuffer?: string } = {
+    id: 'sess_alice_1',
+    userId: idAlice.userId,
+    userName: 'Alice',
+    language: 'en',
+    mode: 'practice',
+    practiceTopic: 'Business & Office',
+    voiceName: 'Zephyr',
+    startedAt: '2026-11-23T10:00:00.000Z',
+    endedAt: '2026-11-23T10:02:15.000Z',
+    durationSeconds: 135,
+    turns: [
+      { id: 't1', speaker: 'ai', text: 'Hi Alice! Ready to practice office English?', timestamp: '10:00', createdAtMs: 1 },
+      { id: 't2', speaker: 'user', text: 'Yes, let us talk about buyer meetings.', timestamp: '10:01', createdAtMs: 2 },
+    ],
+    previewText: 'Yes, let us talk about buyer meetings.',
+    rawAudioBuffer: 'SHOULD_BE_STRIPPED',
+  };
+
+  await saveEnglishLiveSession(idAlice.userId, aliceSession);
+  const aliceLoaded = await loadEnglishLiveSessions(idAlice.userId);
+  const bobLoaded = await loadEnglishLiveSessions(idBob.userId);
+  assert(aliceLoaded.length === 1 && aliceLoaded[0].id === 'sess_alice_1', 'Alice reads her own saved transcript');
+  assert(!('rawAudioBuffer' in aliceLoaded[0]), 'Strips any raw audio fields before persisting history');
+  assert(bobLoaded.length === 0, 'Bob cannot read Alice saved transcripts');
+
+  let crossSaveBlocked = false;
+  try {
+    await saveEnglishLiveSession(idBob.userId, aliceSession);
+  } catch {
+    crossSaveBlocked = true;
+  }
+  assert(crossSaveBlocked, 'Blocks cross-user save mutation');
+
+  const summary = buildResumeSummary(aliceLoaded[0]);
+  assert(
+    summary.includes('Business & Office') && summary.includes('buyer meetings') && summary.length <= 880,
+    'Generates concise resume context summary from previous turns',
+  );
+
+  await deleteEnglishLiveSession(idAlice.userId, 'sess_alice_1');
+  assert((await loadEnglishLiveSessions(idAlice.userId)).length === 0, 'Deletes individual saved session');
+
+  await saveEnglishLiveSession(idAlice.userId, aliceSession);
+  await clearEnglishLiveHistory(idAlice.userId);
+  assert((await loadEnglishLiveSessions(idAlice.userId)).length === 0, 'Clears all user history cleanly');
+
+  console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+runTests().catch((err) => {
+  console.error('Test runner fatal error:', err);
+  process.exit(1);
+});

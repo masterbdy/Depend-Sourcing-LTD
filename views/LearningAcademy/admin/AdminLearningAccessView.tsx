@@ -2,18 +2,14 @@ import React, { useState, useMemo } from 'react';
 import {
   ShieldCheck,
   Search,
-  CheckCircle2,
-  XCircle,
-  Power,
-  Users,
-  Sparkles,
-  RotateCcw,
   History,
-  Lock,
   Globe
 } from 'lucide-react';
-import { Staff } from '../../../types';
-import { SUPPORTED_LANGUAGES } from '../core/languagesRegistry';
+import { Staff, UserRole } from '../../../types';
+import {
+  ACCESS_CONTROL_ITEMS,
+  LIVE_AI_CHAT_PERMISSION_CODE,
+} from '../core/languagesRegistry';
 import { GlobalLearningSettings, LearningAuditLog, LanguageAccessMap } from '../core/types';
 
 interface AdminLearningAccessViewProps {
@@ -25,6 +21,7 @@ interface AdminLearningAccessViewProps {
   onUpdateUserAccess: (staffId: string, langCode: string, grant: boolean) => void;
   auditLogs: LearningAuditLog[];
   currentUser: string | null;
+  currentUserRole?: UserRole | null;
 }
 
 export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = ({
@@ -36,12 +33,15 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
   onUpdateUserAccess,
   auditLogs,
   currentUser,
+  currentUserRole = UserRole.ADMIN,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLangFilter, setSelectedLangFilter] = useState<string>('all');
   const [accessFilter, setAccessFilter] = useState<'all' | 'granted' | 'revoked'>('all');
   const [activeTab, setActiveTab] = useState<'users' | 'global' | 'audit'>('users');
   const [actionSuccessMessage, setActionSuccessMessage] = useState<string | null>(null);
+
+  const isAdminUser = currentUserRole === UserRole.ADMIN;
 
   const showNotification = (msg: string) => {
     setActionSuccessMessage(msg);
@@ -50,6 +50,10 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
 
   // Toggle global availability for all users
   const handleToggleEveryone = (langCode: string) => {
+    if (langCode === LIVE_AI_CHAT_PERMISSION_CODE && !isAdminUser) {
+      showNotification('⚠️ শুধুমাত্র Admin Live AI Chat-এর গ্লোবাল রুলস পরিবর্তন করতে পারবেন।');
+      return;
+    }
     const current = globalSettings.languageAvailability[langCode] || {
       enabledForEveryone: false,
       disabledGlobally: false,
@@ -66,7 +70,7 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
     };
     onUpdateGlobalSettings(updated);
     showNotification(
-      `🌐 ${langCode.toUpperCase()}: ${
+      `🌐 ${langCode === LIVE_AI_CHAT_PERMISSION_CODE ? 'LIVE AI CHAT' : langCode.toUpperCase()}: ${
         !current.enabledForEveryone ? 'সকল স্টাফের জন্য উন্মুক্ত করা হয়েছে' : 'সবার জন্য উন্মুক্ততা বন্ধ করা হয়েছে'
       }`
     );
@@ -74,6 +78,10 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
 
   // Toggle global kill switch (disable completely)
   const handleToggleGloballyDisabled = (langCode: string) => {
+    if (langCode === LIVE_AI_CHAT_PERMISSION_CODE && !isAdminUser) {
+      showNotification('⚠️ শুধুমাত্র Admin Live AI Chat-এর গ্লোবাল রুলস পরিবর্তন করতে পারবেন।');
+      return;
+    }
     const current = globalSettings.languageAvailability[langCode] || {
       enabledForEveryone: false,
       disabledGlobally: false,
@@ -90,7 +98,7 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
     };
     onUpdateGlobalSettings(updated);
     showNotification(
-      `⚠️ ${langCode.toUpperCase()}: ${
+      `⚠️ ${langCode === LIVE_AI_CHAT_PERMISSION_CODE ? 'LIVE AI CHAT' : langCode.toUpperCase()}: ${
         !current.disabledGlobally ? 'সাময়িকভাবে বন্ধ করা হয়েছে' : 'পুনরায় সক্রিয় করা হয়েছে'
       }`
     );
@@ -109,7 +117,10 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
       if (!matchesSearch) return false;
 
       if (selectedLangFilter !== 'all') {
-        const hasAccess = !!userAccessMap[s.id]?.[selectedLangFilter];
+        const hasAccess =
+          selectedLangFilter === LIVE_AI_CHAT_PERMISSION_CODE
+            ? s.role === UserRole.ADMIN || userAccessMap[s.id]?.[LIVE_AI_CHAT_PERMISSION_CODE] === true
+            : !!userAccessMap[s.id]?.[selectedLangFilter];
         if (accessFilter === 'granted' && !hasAccess) return false;
         if (accessFilter === 'revoked' && hasAccess) return false;
       }
@@ -189,14 +200,14 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
               />
             </div>
 
-            {/* Filter by Language */}
+            {/* Filter by Language / Feature */}
             <select
               value={selectedLangFilter}
               onChange={(e) => setSelectedLangFilter(e.target.value)}
               className="px-4 py-3 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl text-xs font-bold text-gray-800 dark:text-gray-200 focus:outline-none"
             >
               <option value="all">সকল ভাষা ফিল্টার</option>
-              {SUPPORTED_LANGUAGES.map((l) => (
+              {ACCESS_CONTROL_ITEMS.map((l) => (
                 <option key={l.code} value={l.code}>
                   {l.flag} {l.name}
                 </option>
@@ -228,6 +239,7 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
                   english: true,
                   chinese: staff.hasChineseAcademyAccess === true,
                   spanish: false,
+                  live_ai_chat: false,
                 };
 
                 return (
@@ -266,19 +278,25 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
                       </div>
                     </div>
 
-                    {/* Language Access Switches */}
+                    {/* Language & Feature Access Switches */}
                     <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-start lg:justify-end">
-                      {SUPPORTED_LANGUAGES.map((lang) => {
-                        const hasAccess = userAccess[lang.code] === true;
-                        const isGloballyDisabled =
-                          globalSettings.languageAvailability[lang.code]?.disabledGlobally;
+                      {ACCESS_CONTROL_ITEMS.map((lang) => {
+                        const isLiveAiItem = lang.code === LIVE_AI_CHAT_PERMISSION_CODE;
+                        const isTargetAdmin = staff.role === UserRole.ADMIN;
+                        const hasAccess = isLiveAiItem
+                          ? isTargetAdmin || userAccess[lang.code] === true
+                          : userAccess[lang.code] === true;
                         const isEveryoneEnabled =
                           globalSettings.languageAvailability[lang.code]?.enabledForEveryone;
+                        const isLockedForControl =
+                          isLiveAiItem && (isTargetAdmin || !isAdminUser);
 
                         return (
                           <button
                             key={lang.code}
+                            disabled={isLockedForControl}
                             onClick={() => {
+                              if (isLockedForControl) return;
                               onUpdateUserAccess(staff.id, lang.code, !hasAccess);
                               showNotification(
                                 `${staff.name}-কে ${lang.name} ${
@@ -286,12 +304,20 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
                                 }`
                               );
                             }}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all active:scale-95 ${
+                            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all ${
+                              isLockedForControl ? 'opacity-80 cursor-default' : 'active:scale-95'
+                            } ${
                               hasAccess
                                 ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
                                 : 'bg-gray-50 dark:bg-gray-800 text-gray-500 border-gray-200 dark:border-gray-700 hover:bg-gray-100'
                             }`}
-                            title={`${lang.name} টগল করুন`}
+                            title={
+                              isLiveAiItem && isTargetAdmin
+                                ? 'Admin সর্বদা অনুমোদিত'
+                                : isLiveAiItem && !isAdminUser
+                                  ? 'শুধুমাত্র Admin পরিবর্তন করতে পারবেন'
+                                  : `${lang.name} টগল করুন`
+                            }
                           >
                             <span>{lang.flag}</span>
                             <span>{lang.name}</span>
@@ -327,11 +353,13 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {SUPPORTED_LANGUAGES.map((lang) => {
+            {ACCESS_CONTROL_ITEMS.map((lang) => {
               const rule = globalSettings.languageAvailability[lang.code] || {
                 enabledForEveryone: false,
                 disabledGlobally: false,
               };
+              const isLiveAiRestricted =
+                lang.code === LIVE_AI_CHAT_PERMISSION_CODE && !isAdminUser;
 
               return (
                 <div
@@ -360,8 +388,11 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
                         <p className="text-[10px] text-gray-400">ব্যক্তিগত পারমিশন ছাড়াই সবাই দেখতে পাবে</p>
                       </div>
                       <button
+                        disabled={isLiveAiRestricted}
                         onClick={() => handleToggleEveryone(lang.code)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${
+                          isLiveAiRestricted ? 'opacity-50 cursor-not-allowed' : ''
+                        } ${
                           rule.enabledForEveryone
                             ? 'bg-emerald-600 text-white'
                             : 'bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300'
@@ -380,8 +411,11 @@ export const AdminLearningAccessView: React.FC<AdminLearningAccessViewProps> = (
                         <p className="text-[10px] text-gray-400">এডমিন ছাড়া সবার জন্য লুকিয়ে রাখবে</p>
                       </div>
                       <button
+                        disabled={isLiveAiRestricted}
                         onClick={() => handleToggleGloballyDisabled(lang.code)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${
+                          isLiveAiRestricted ? 'opacity-50 cursor-not-allowed' : ''
+                        } ${
                           rule.disabledGlobally
                             ? 'bg-red-600 text-white'
                             : 'bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300'
