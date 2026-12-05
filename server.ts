@@ -8,6 +8,7 @@ import {
   getEnglishLiveCapabilities,
   mintEnglishLiveEphemeralToken,
 } from './services/englishLiveServerService';
+import { sanitizeGeminiDiagnosticText } from './services/englishLiveTokenService';
 import {
   authenticateWithAppCredentials,
   buildClearSessionCookieHeader,
@@ -1705,19 +1706,33 @@ Return ONLY valid JSON matching this exact structure:
       });
 
       if (result.ok === false) {
+        console.error(
+          '[/api/english-live/token] Mint failed:',
+          JSON.stringify({
+            httpStatus: result.httpStatus,
+            errorCode: result.errorCode,
+            upstreamStatus: result.upstreamStatus,
+            detail: result.diagnosticDetail || result.error,
+          }),
+        );
         return res.status(result.httpStatus).json({
           ok: false,
           errorCode: result.errorCode,
           error: result.error,
+          ...(result.diagnosticDetail ? { diagnosticDetail: result.diagnosticDetail } : {}),
+          ...(result.upstreamStatus ? { upstreamStatus: result.upstreamStatus } : {}),
         });
       }
 
       return res.status(200).json(result);
     } catch (err: any) {
+      const safeMsg = sanitizeGeminiDiagnosticText(err?.message || err || 'Failed to mint ephemeral session token.');
+      console.error('[/api/english-live/token] Unhandled exception:', safeMsg);
       return res.status(500).json({
         ok: false,
         errorCode: 'TOKEN_MINT_FAILED',
-        error: err?.message || 'Failed to mint ephemeral session token.',
+        error: safeMsg || 'Failed to mint ephemeral session token.',
+        diagnosticDetail: safeMsg,
       });
     }
   });

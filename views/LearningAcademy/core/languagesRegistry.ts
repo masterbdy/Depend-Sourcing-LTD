@@ -1,4 +1,4 @@
-import { LanguageConfig, GlobalLearningSettings } from './types';
+import type { LanguageConfig, GlobalLearningSettings } from './types.js';
 
 // Scalable Language Registry
 // Additional languages like Arabic, Japanese, Korean, French, German can be registered here with zero redesign!

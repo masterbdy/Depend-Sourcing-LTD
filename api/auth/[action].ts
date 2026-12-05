@@ -97,7 +97,19 @@ export async function handleAuthSession(req: any, res: any) {
   }
 
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawBody = req?.body;
+    const body =
+      rawBody && typeof rawBody === 'object' && !Buffer.isBuffer(rawBody)
+        ? rawBody
+        : (() => {
+            try {
+              const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || '');
+              const parsed = JSON.parse(text);
+              return parsed && typeof parsed === 'object' ? parsed : {};
+            } catch {
+              return {};
+            }
+          })();
 
     if (typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim()) {
       const fbAuth = await verifyBearerToken(body.firebaseIdToken.trim(), {

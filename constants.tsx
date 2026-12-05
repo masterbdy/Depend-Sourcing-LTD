@@ -131,14 +131,5 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   [UserRole.GUEST]: 'গেস্ট ইউজার',
 };
 
-// Fixed Firebase Configuration
-export const DEFAULT_FIREBASE_CONFIG = {
-  apiKey: "AIzaSyAer9GCRz3DAAOkrhA9OiVVTcCmVBQPqhY",
-  authDomain: "depend-with-mehedi.firebaseapp.com",
-  projectId: "depend-with-mehedi",
-  databaseURL: "https://depend-with-mehedi-default-rtdb.firebaseio.com",
-  storageBucket: "depend-with-mehedi.firebasestorage.app",
-  messagingSenderId: "388384301540",
-  appId: "1:388384301540:web:7e710df2c267b133e8a7f1",
-  measurementId: "G-FZ75S1C3XS"
-};
+// Fixed Firebase Configuration (re-exported from pure TS module for Vercel/Node ESM compatibility)
+export { DEFAULT_FIREBASE_CONFIG } from './services/firebaseDefaults.js';

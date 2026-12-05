@@ -186,8 +186,8 @@ async function readLearningAccessSnapshot(options?: {
 
     const auditLogs: LearningAuditLog[] = [];
     if (auditRes.ok && auditRes.data && typeof auditRes.data === 'object') {
-      for (const item of Object.values(auditRes.data)) {
-        if (item && typeof item === 'object' && item.id) {
+      for (const item of Object.values(auditRes.data as Record<string, LearningAuditLog>)) {
+        if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
           auditLogs.push(item);
         }
       }

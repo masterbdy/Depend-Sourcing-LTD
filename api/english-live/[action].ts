@@ -2,11 +2,25 @@ import { analyzeSpokenEnglishSentenceServer } from '../../services/englishCorrec
 import {
   getEnglishLiveCapabilities,
   mintEnglishLiveEphemeralToken,
-} from '../../services/englishLiveServerService.js';
+  sanitizeGeminiDiagnosticText,
+} from '../../services/englishLiveTokenService.js';
 import { runAiEnglishTeacherStep } from '../../services/englishTeacherService.js';
 import { translateEnglishToBengaliServer } from '../../services/englishTranslationService.js';
 import { resolveVerifiedCallerFromRequest } from '../../services/liveAiAuthService.js';
 import { verifyLiveAiAccessForCaller } from '../../services/liveAiPermissionService.js';
+
+function parseJsonBody(req: any): Record<string, any> {
+  const raw = req?.body;
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Buffer.isBuffer(raw)) return raw;
+  try {
+    const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function isAllowedOrigin(origin: string, hostHeader?: string): boolean {
   if (!origin) return false;
@@ -86,7 +100,7 @@ export async function handleEnglishLiveToken(req: any, res: any) {
       });
     }
 
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const body = parseJsonBody(req);
     const result = await mintEnglishLiveEphemeralToken({
       language: body.language,
       mode: body.mode,
@@ -99,19 +113,33 @@ export async function handleEnglishLiveToken(req: any, res: any) {
     });
 
     if (result.ok === false) {
+      console.error(
+        '[/api/english-live/token] Mint failed:',
+        JSON.stringify({
+          httpStatus: result.httpStatus,
+          errorCode: result.errorCode,
+          upstreamStatus: result.upstreamStatus,
+          detail: result.diagnosticDetail || result.error,
+        }),
+      );
       return res.status(result.httpStatus).json({
         ok: false,
         errorCode: result.errorCode,
         error: result.error,
+        ...(result.diagnosticDetail ? { diagnosticDetail: result.diagnosticDetail } : {}),
+        ...(result.upstreamStatus ? { upstreamStatus: result.upstreamStatus } : {}),
       });
     }
 
     return res.status(200).json(result);
   } catch (err: any) {
+    const safeMsg = sanitizeGeminiDiagnosticText(err?.message || err || 'Failed to mint ephemeral session token.');
+    console.error('[/api/english-live/token] Unhandled exception:', safeMsg);
     return res.status(500).json({
       ok: false,
       errorCode: 'TOKEN_MINT_FAILED',
-      error: err?.message || 'Failed to mint ephemeral session token.',
+      error: safeMsg || 'Failed to mint ephemeral session token.',
+      diagnosticDetail: safeMsg,
     });
   }
 }

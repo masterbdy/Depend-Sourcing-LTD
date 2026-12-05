@@ -120,6 +120,10 @@ async function decodeWsPayload(data: unknown): Promise<any | null> {
       const txt = new TextDecoder().decode(data);
       return JSON.parse(txt);
     }
+    if (ArrayBuffer.isView(data)) {
+      const txt = new TextDecoder().decode(data);
+      return JSON.parse(txt);
+    }
   } catch {
     return null;
   }
@@ -486,10 +490,32 @@ export class EnglishLiveSessionClient {
       }),
     });
 
-    const data: any = await resp.json().catch(() => null);
-    if (!resp.ok || !data?.ok || !data?.wsUrl) {
+    const rawText = await resp.text().catch(() => '');
+    let data: any = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
+
+    if (!resp.ok || !data?.ok || !data?.wsUrl || !data?.setupPayload) {
       const code = data?.errorCode || 'TOKEN_MINT_FAILED';
-      const message = data?.error || `Failed to obtain live session token (HTTP ${resp.status}).`;
+      const rawSnippet = !data && rawText
+        ? rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180)
+        : '';
+      if (data?.diagnosticDetail || data?.upstreamStatus || rawSnippet) {
+        console.error('[EnglishLiveClient] Token endpoint failure:', {
+          httpStatus: resp.status,
+          errorCode: code,
+          upstreamStatus: data?.upstreamStatus,
+          detail: data?.diagnosticDetail || rawSnippet || data?.error,
+        });
+      }
+      const message =
+        data?.error ||
+        (rawSnippet
+          ? `Failed to obtain live session token (HTTP ${resp.status}: ${rawSnippet}).`
+          : `Failed to obtain live session token (HTTP ${resp.status}).`);
       this.callbacks.onError(code, message);
       throw new Error(message);
     }
@@ -511,12 +537,34 @@ export class EnglishLiveSessionClient {
       }, 10000);
 
       ws.onopen = () => {
-        ws.send(JSON.stringify(data.setupPayload));
+        try {
+          ws.send(JSON.stringify(data.setupPayload));
+        } catch (sendErr: any) {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            const err = new Error(sendErr?.message || 'Failed to send Live setup payload.');
+            this.callbacks.onError('CONNECTION_ERROR', err.message);
+            reject(err);
+          }
+        }
       };
 
       ws.onmessage = async (event) => {
         const msg = await decodeWsPayload(event.data);
         if (!msg) return;
+
+        if (msg?.error?.message && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          const err = new Error(msg.error.message);
+          this.callbacks.onError('LIVE_ERROR', err.message);
+          try {
+            ws.close();
+          } catch {}
+          reject(err);
+          return;
+        }
 
         if (msg.setupComplete && !settled) {
           settled = true;

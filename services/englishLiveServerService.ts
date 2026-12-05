@@ -2,17 +2,19 @@ import { GoogleGenAI, LiveServerMessage, Modality, type Session } from '@google/
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Socket } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
+import { ENGLISH_LIVE_MODEL } from './englishLiveConfig.js';
 import {
-  buildEnglishFriendSystemInstruction,
-  ENGLISH_LIVE_MODEL,
-  ENGLISH_LIVE_VOICES,
-  isValidEnglishLiveVoice,
-  normalizeEnglishLiveLanguage,
-  normalizeEnglishLiveMode,
-  sanitizePracticeTopic,
-  type EnglishLiveConversationMode,
-  type EnglishLiveVoiceId,
-} from './englishLiveConfig.js';
+  classifyGeminiError,
+  DEFAULT_ENGLISH_LIVE_VOICE,
+  getEnglishLiveCapabilities,
+  getServerGeminiKey,
+  mintEnglishLiveEphemeralToken,
+  validateLiveSessionParams,
+  type MintTokenError,
+  type MintTokenRequest,
+  type MintTokenResult,
+  type MintTokenSuccess,
+} from './englishLiveTokenService.js';
 import {
   resolveVerifiedCallerFromRequest,
   sanitizePermissionKey,
@@ -23,289 +25,17 @@ import {
   verifyLiveAiAccessForCaller,
 } from './liveAiPermissionService.js';
 
-export interface MintTokenRequest {
-  language?: string;
-  mode?: string;
-  practiceTopic?: string;
-  voiceName?: string;
-  userId?: string;
-  userName?: string;
-  resumeSummary?: string;
-  teacherContext?: string;
-}
+export {
+  getEnglishLiveCapabilities,
+  mintEnglishLiveEphemeralToken,
+  validateLiveSessionParams,
+  type MintTokenError,
+  type MintTokenRequest,
+  type MintTokenResult,
+  type MintTokenSuccess,
+};
 
-export interface MintTokenSuccess {
-  ok: true;
-  authToken: string;
-  wsUrl: string;
-  model: string;
-  voiceName: EnglishLiveVoiceId;
-  mode: EnglishLiveConversationMode;
-  practiceTopic: string;
-  language: 'en';
-  speedSupported: false;
-  expiresAt: string;
-  newSessionExpiresAt: string;
-  setupPayload: Record<string, any>;
-}
-
-export interface MintTokenError {
-  ok: false;
-  httpStatus: number;
-  errorCode:
-    | 'API_KEY_MISSING'
-    | 'UNSUPPORTED_LANGUAGE'
-    | 'INVALID_VOICE'
-    | 'QUOTA_EXHAUSTED'
-    | 'AUTH_ERROR'
-    | 'MODEL_NOT_FOUND'
-    | 'TOKEN_MINT_FAILED';
-  error: string;
-}
-
-export type MintTokenResult = MintTokenSuccess | MintTokenError;
-
-const DEFAULT_VOICE: EnglishLiveVoiceId = 'Zephyr';
-
-function getServerGeminiKey(): string {
-  return (process.env.GEMINI_API_KEY || '').trim();
-}
-
-export function getEnglishLiveCapabilities() {
-  return {
-    ok: true,
-    model: ENGLISH_LIVE_MODEL,
-    configured: Boolean(getServerGeminiKey()),
-    language: 'en',
-    supportedLanguages: ['en'],
-    modes: ['free', 'practice', 'teacher'],
-    voices: ENGLISH_LIVE_VOICES,
-    speedSupported: false,
-    transports: ['server-ws', 'ephemeral-token'],
-    audioFormat: {
-      inputMimeType: 'audio/pcm;rate=16000',
-      inputSampleRateHz: 16000,
-      outputSampleRateHz: 24000,
-    },
-  };
-}
-
-export function validateLiveSessionParams(input: MintTokenRequest): {
-  ok: true;
-  mode: EnglishLiveConversationMode;
-  practiceTopic: string;
-  voiceName: EnglishLiveVoiceId;
-  systemInstruction: string;
-  userName?: string;
-} | {
-  ok: false;
-  httpStatus: number;
-  errorCode: 'UNSUPPORTED_LANGUAGE' | 'INVALID_VOICE';
-  error: string;
-} {
-  const lang = normalizeEnglishLiveLanguage(input.language);
-  if (!lang) {
-    return {
-      ok: false,
-      httpStatus: 400,
-      errorCode: 'UNSUPPORTED_LANGUAGE',
-      error: 'English AI Live Friend currently supports English ("en") only.',
-    };
-  }
-
-  const requestedVoice = input.voiceName?.trim() || DEFAULT_VOICE;
-  if (!isValidEnglishLiveVoice(requestedVoice)) {
-    return {
-      ok: false,
-      httpStatus: 400,
-      errorCode: 'INVALID_VOICE',
-      error: `Unsupported voice "${requestedVoice}". Supported voices: ${ENGLISH_LIVE_VOICES.map((v) => v.id).join(', ')}.`,
-    };
-  }
-
-  const mode = normalizeEnglishLiveMode(input.mode);
-  const practiceTopic = sanitizePracticeTopic(input.practiceTopic);
-  const systemInstruction = buildEnglishFriendSystemInstruction({
-    mode,
-    practiceTopic,
-    userName: input.userName,
-    resumeSummary: input.resumeSummary,
-    teacherContext: input.teacherContext,
-  });
-
-  return {
-    ok: true,
-    mode,
-    practiceTopic,
-    voiceName: requestedVoice,
-    systemInstruction,
-    userName: input.userName,
-  };
-}
-
-function classifyGeminiError(err: any): {
-  httpStatus: number;
-  errorCode: 'QUOTA_EXHAUSTED' | 'AUTH_ERROR' | 'MODEL_NOT_FOUND' | 'TOKEN_MINT_FAILED';
-  message: string;
-} {
-  const rawMsg = String(err?.message || err || 'Live session initialization failed');
-  const lower = rawMsg.toLowerCase();
-
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
-    return {
-      httpStatus: 429,
-      errorCode: 'QUOTA_EXHAUSTED',
-      message: 'Live voice API quota limit reached temporarily. Please try again in a moment.',
-    };
-  }
-  if (lower.includes('permission_denied') || lower.includes('api_key_invalid') || lower.includes('401') || lower.includes('403')) {
-    return {
-      httpStatus: 403,
-      errorCode: 'AUTH_ERROR',
-      message: 'Server Gemini API credentials were rejected. Please check Settings > Secrets.',
-    };
-  }
-  if (lower.includes('not_found') || lower.includes('404')) {
-    return {
-      httpStatus: 404,
-      errorCode: 'MODEL_NOT_FOUND',
-      message: `Gemini Live model "${ENGLISH_LIVE_MODEL}" is unavailable on the configured endpoint.`,
-    };
-  }
-
-  return {
-    httpStatus: 500,
-    errorCode: 'TOKEN_MINT_FAILED',
-    message: rawMsg.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]'),
-  };
-}
-
-export async function mintEnglishLiveEphemeralToken(
-  input: MintTokenRequest,
-): Promise<MintTokenResult> {
-  const apiKey = getServerGeminiKey();
-  if (!apiKey) {
-    return {
-      ok: false,
-      httpStatus: 503,
-      errorCode: 'API_KEY_MISSING',
-      error: 'Gemini API key is not configured on the server.',
-    };
-  }
-
-  const validated = validateLiveSessionParams(input);
-  if (validated.ok === false) {
-    return validated;
-  }
-
-  const now = Date.now();
-  const expireTime = new Date(now + 30 * 60 * 1000).toISOString();
-  const newSessionExpireTime = new Date(now + 2 * 60 * 1000).toISOString();
-
-  try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      apiVersion: 'v1alpha',
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
-    const token = await ai.authTokens.create({
-      config: {
-        uses: 1,
-        expireTime,
-        newSessionExpireTime,
-        liveConnectConstraints: {
-          model: ENGLISH_LIVE_MODEL,
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: validated.voiceName,
-                },
-              },
-            },
-            systemInstruction: validated.systemInstruction,
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            realtimeInputConfig: {
-              automaticActivityDetection: {
-                disabled: false,
-              },
-            },
-          },
-        },
-      },
-    });
-
-    if (!token?.name) {
-      return {
-        ok: false,
-        httpStatus: 502,
-        errorCode: 'TOKEN_MINT_FAILED',
-        error: 'Ephemeral token service returned an empty token.',
-      };
-    }
-
-    const wsUrl =
-      `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained` +
-      `?access_token=${encodeURIComponent(token.name)}`;
-
-    // Setup frame matching liveConnectParametersToMldev format for direct constrained WS
-    const setupPayload = {
-      setup: {
-        model: `models/${ENGLISH_LIVE_MODEL}`,
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: validated.voiceName,
-              },
-            },
-          },
-        },
-        systemInstruction: {
-          parts: [{ text: validated.systemInstruction }],
-        },
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        realtimeInputConfig: {
-          automaticActivityDetection: {
-            disabled: false,
-          },
-        },
-      },
-    };
-
-    return {
-      ok: true,
-      authToken: token.name,
-      wsUrl,
-      model: ENGLISH_LIVE_MODEL,
-      voiceName: validated.voiceName,
-      mode: validated.mode,
-      practiceTopic: validated.practiceTopic,
-      language: 'en',
-      speedSupported: false,
-      expiresAt: expireTime,
-      newSessionExpiresAt: newSessionExpireTime,
-      setupPayload,
-    };
-  } catch (err: any) {
-    const classified = classifyGeminiError(err);
-    return {
-      ok: false,
-      httpStatus: classified.httpStatus,
-      errorCode: classified.errorCode,
-      error: classified.message,
-    };
-  }
-}
+const DEFAULT_VOICE = DEFAULT_ENGLISH_LIVE_VOICE;
 
 function sendWsJson(ws: WebSocket, payload: Record<string, any>) {
   if (ws.readyState === WebSocket.OPEN) {

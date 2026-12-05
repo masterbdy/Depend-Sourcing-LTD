@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { DEFAULT_FIREBASE_CONFIG } from '../constants.js';
+import { DEFAULT_FIREBASE_CONFIG } from './firebaseDefaults.js';
 import { rtdbRead } from './firebaseServerClient.js';
 import { UserRole, type Staff } from '../types.js';
 
@@ -60,6 +60,26 @@ function getSessionSigningSecret(): Buffer {
   if (envSecret) {
     return crypto.createHash('sha256').update(envSecret).digest();
   }
+
+  // Derive a deterministic server-wide secret across separate Vercel serverless functions
+  // (e.g. /api/auth/session and /api/english-live/token) from existing server-side credentials.
+  const serverSecretParts = [
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || '',
+    process.env.FIREBASE_PRIVATE_KEY?.trim() || '',
+    process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '',
+    process.env.ADMIN_ACCESS_PASSWORD?.trim() || '',
+    process.env.MD_ACCESS_PASSWORD?.trim() || '',
+    process.env.CRON_SECRET?.trim() || '',
+  ].filter(Boolean);
+
+  if (serverSecretParts.length > 0) {
+    const scopeId = process.env.VERCEL_PROJECT_ID?.trim() || DEFAULT_FIREBASE_CONFIG.projectId;
+    return crypto
+      .createHash('sha256')
+      .update(`depend_live_ai_session_v1:${scopeId}:${serverSecretParts.join('|')}`)
+      .digest();
+  }
+
   const g = globalThis as unknown as { __dependLiveAiSessionSecret?: Buffer };
   if (!g.__dependLiveAiSessionSecret) {
     g.__dependLiveAiSessionSecret = crypto.randomBytes(32);
@@ -594,7 +614,7 @@ export function extractBearerTokenFromRequest(req: {
   headers?: Record<string, string | string[] | undefined>;
   url?: string;
 }): string {
-  const authRaw = req.headers?.authorization;
+  const authRaw = req.headers?.authorization ?? (req.headers as any)?.Authorization;
   const authHeader = Array.isArray(authRaw) ? authRaw[0] : authRaw || '';
   if (typeof authHeader === 'string' && authHeader.trim()) {
     const trimmed = authHeader.trim();
@@ -614,7 +634,7 @@ export function extractBearerTokenFromRequest(req: {
     } catch {}
   }
 
-  const cookies = parseCookieHeader(req.headers?.cookie);
+  const cookies = parseCookieHeader(req.headers?.cookie ?? (req.headers as any)?.Cookie);
   const cookieToken = cookies[LIVE_AI_SESSION_COOKIE_NAME];
   if (cookieToken && cookieToken.trim()) {
     return cookieToken.trim();
