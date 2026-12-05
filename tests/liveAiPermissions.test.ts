@@ -25,12 +25,16 @@ import {
   LIVE_AI_CHAT_PERMISSION_CODE,
   SUPPORTED_LANGUAGES,
 } from '../views/LearningAcademy/core/languagesRegistry.js';
-import sessionHandler from '../api/auth/session.js';
-import learningAccessHandler from '../api/learning-academy/access.js';
-import tokenHandler from '../api/english-live/token.js';
-import correctHandler from '../api/english-live/correct.js';
-import translateHandler from '../api/english-live/translate.js';
-import stepHandler from '../api/english-teacher/step.js';
+import {
+  handleAuthSession as sessionHandler,
+  handleLearningAcademyAccess as learningAccessHandler,
+} from '../api/auth/[action].js';
+import {
+  handleEnglishLiveToken as tokenHandler,
+  handleEnglishLiveCorrect as correctHandler,
+  handleEnglishLiveTranslate as translateHandler,
+  handleEnglishTeacherStep as stepHandler,
+} from '../api/english-live/[action].js';
 
 let passed = 0;
 let failed = 0;

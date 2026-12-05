@@ -22,6 +22,26 @@
   ],
   "rewrites": [
     {
+      "source": "/api/app-version",
+      "destination": "/api/health?route=app-version"
+    },
+    {
+      "source": "/api/system-health/status",
+      "destination": "/api/health?route=system-health-status"
+    },
+    {
+      "source": "/api/learning-academy/access",
+      "destination": "/api/auth/learning-academy-access"
+    },
+    {
+      "source": "/api/english-teacher/step",
+      "destination": "/api/english-live/teacher-step"
+    },
+    {
+      "source": "/api/reminders/action",
+      "destination": "/api/send-push?route=reminder-action"
+    },
+    {
       "source": "/((?!api/.*|\\.well-known/.*).*)",
       "destination": "/index.html"
     }

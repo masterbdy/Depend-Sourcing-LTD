@@ -29,7 +29,7 @@ import {
   buildTeacherInitialGreetingPrompt,
   buildTeacherLiveContextSummary,
 } from '../services/englishTeacherClient.js';
-import stepHandler from '../api/english-teacher/step.js';
+import { handleEnglishTeacherStep as stepHandler } from '../api/english-live/[action].js';
 import { issueSignedSessionToken } from '../services/liveAiAuthService.js';
 import { UserRole } from '../types.js';
 

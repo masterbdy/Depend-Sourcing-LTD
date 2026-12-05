@@ -11,7 +11,7 @@ import {
   normalizeCorrectionPayload,
 } from '../services/englishCorrectionService.js';
 import { SessionCorrectionTracker } from '../services/englishCorrectionClient.js';
-import correctHandler from '../api/english-live/correct.js';
+import { handleEnglishLiveCorrect as correctHandler } from '../api/english-live/[action].js';
 import { issueSignedSessionToken } from '../services/liveAiAuthService.js';
 import { UserRole } from '../types.js';
 import { buildEnglishFriendSystemInstruction } from '../services/englishLiveConfig.js';

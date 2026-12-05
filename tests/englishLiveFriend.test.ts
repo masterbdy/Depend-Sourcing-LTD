@@ -16,7 +16,7 @@ import {
   mintEnglishLiveEphemeralToken,
   validateLiveSessionParams,
 } from '../services/englishLiveServerService.js';
-import tokenHandler from '../api/english-live/token.js';
+import { handleEnglishLiveToken as tokenHandler } from '../api/english-live/[action].js';
 import { issueSignedSessionToken } from '../services/liveAiAuthService.js';
 import { UserRole } from '../types.js';
 import {

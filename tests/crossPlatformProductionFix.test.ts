@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import sendEmailHandler from '../api/send-email';
-import appVersionHandler from '../api/app-version';
+import { handleAppVersion as appVersionHandler } from '../api/health';
 import {
   DEFAULT_FIREBASE_CONFIG,
 } from '../constants';

@@ -16,7 +16,7 @@ import {
   computeRetryDelayMs,
   type TurnTranslationState,
 } from '../services/englishTranslationClient.js';
-import translateHandler from '../api/english-live/translate.js';
+import { handleEnglishLiveTranslate as translateHandler } from '../api/english-live/[action].js';
 import { buildEnglishFriendSystemInstruction } from '../services/englishLiveConfig.js';
 import {
   DEFAULT_ENGLISH_LIVE_PREFS,

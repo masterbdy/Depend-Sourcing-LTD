@@ -5,7 +5,12 @@ import {
   resolveVerifiedCallerFromRequest,
   verifyBearerToken,
 } from '../../services/liveAiAuthService.js';
-import { checkLiveAiChatPermission } from '../../services/liveAiPermissionService.js';
+import {
+  checkLiveAiChatPermission,
+  getLearningAcademyAccessForCaller,
+  updateLearningAcademyGlobalSettings,
+  updateLearningAcademyUserAccess,
+} from '../../services/liveAiPermissionService.js';
 
 function isAllowedOrigin(origin: string, hostHeader?: string): boolean {
   if (!origin) return false;
@@ -32,7 +37,7 @@ function isSecureRequest(req: any): boolean {
   return proto === 'https' || Boolean(req?.socket?.encrypted);
 }
 
-export default async function handler(req: any, res: any) {
+function applyAuthCorsHeaders(req: any, res: any, methods: string) {
   const origin = typeof req.headers?.origin === 'string' ? req.headers.origin : '';
   const hostHeader =
     typeof req.headers?.['x-forwarded-host'] === 'string'
@@ -46,9 +51,13 @@ export default async function handler(req: any, res: any) {
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', methods);
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+}
+
+export async function handleAuthSession(req: any, res: any) {
+  applyAuthCorsHeaders(req, res, 'GET, POST, DELETE, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -155,4 +164,90 @@ export default async function handler(req: any, res: any) {
       error: err?.message || 'Failed to authenticate session.',
     });
   }
+}
+
+export async function handleLearningAcademyAccess(req: any, res: any) {
+  applyAuthCorsHeaders(req, res, 'GET, POST, OPTIONS');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
+  const caller = await resolveVerifiedCallerFromRequest(req, { forceFreshStaffLookup: true });
+  if (caller.ok === false) {
+    return res.status(caller.httpStatus).json({
+      ok: false,
+      errorCode: caller.errorCode,
+      error: caller.error,
+    });
+  }
+
+  if (req.method === 'GET') {
+    const state = await getLearningAcademyAccessForCaller(caller);
+    if (state.ok === false) {
+      return res.status(state.httpStatus).json({
+        ok: false,
+        errorCode: state.errorCode,
+        error: state.error,
+      });
+    }
+    return res.status(200).json(state);
+  }
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({ ok: false, error: 'Method not allowed' });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (body.action === 'update_global_settings' && body.globalSettings) {
+    const updated = await updateLearningAcademyGlobalSettings(caller, body.globalSettings);
+    if (updated.ok === false) {
+      return res.status(updated.httpStatus).json({
+        ok: false,
+        errorCode: updated.errorCode,
+        error: updated.error,
+      });
+    }
+    return res.status(200).json(updated);
+  }
+
+  const updated = await updateLearningAcademyUserAccess(caller, {
+    staffId: typeof body.staffId === 'string' ? body.staffId : '',
+    langCode: typeof body.langCode === 'string' ? body.langCode : '',
+    grant: body.grant,
+  });
+
+  if (updated.ok === false) {
+    return res.status(updated.httpStatus).json({
+      ok: false,
+      errorCode: updated.errorCode,
+      error: updated.error,
+    });
+  }
+  return res.status(200).json(updated);
+}
+
+function resolveAuthAction(req: any): 'session' | 'learning-academy-access' | 'unknown' {
+  const rawAction = Array.isArray(req?.query?.action) ? req.query.action[0] : req?.query?.action;
+  if (typeof rawAction === 'string' && rawAction.trim()) {
+    const clean = rawAction.trim().toLowerCase();
+    if (clean === 'session') return 'session';
+    if (clean === 'learning-academy-access') return 'learning-academy-access';
+    return 'unknown';
+  }
+  const pathname = (typeof req?.url === 'string' ? req.url : '').split('?')[0].toLowerCase();
+  if (pathname.endsWith('/api/learning-academy/access')) return 'learning-academy-access';
+  if (pathname.endsWith('/api/auth/session')) return 'session';
+  return 'unknown';
+}
+
+export default async function handler(req: any, res: any) {
+  const action = resolveAuthAction(req);
+  if (action === 'session') {
+    return handleAuthSession(req, res);
+  }
+  if (action === 'learning-academy-access') {
+    return handleLearningAcademyAccess(req, res);
+  }
+  return res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', error: 'Endpoint not found' });
 }
